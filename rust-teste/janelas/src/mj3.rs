@@ -758,7 +758,15 @@ pub fn sample_bar(i: &mut Info) {
         if !i.sem_botoes_dir && i.bar_glyph != 0 {
             bar_h = i.bar_glyph; // a medida pelos botões do app vale mais (medir_barra)
         }
-        let lc = if ver_esq { bgr_to_cor(left) } else { i.left_color };
+        // Chromium com o gancho das abas: a 1ª aba começa logo depois dos botões do Mac e o ponto da esquerda caía nela (um
+        // bloco da cor da aba atrás dos botões). A linha das abas é de uma cor só: vale a lida do lado direito
+        let lc = if gancho_vivo() {
+            if ver_dir { bgr_to_cor(right) } else { i.left_color }
+        } else if ver_esq {
+            bgr_to_cor(left)
+        } else {
+            i.left_color
+        };
         let rc = if ver_dir { bgr_to_cor(right) } else { i.right_color };
         // a cor deste estado, já assentada (250 ms depois de ativar/desativar o app repintou), fica lembrada
         let assentada = i.ativou_at == 0 || tick().wrapping_sub(i.ativou_at) > 250;
