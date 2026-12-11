@@ -272,7 +272,14 @@ fn medir_desenho(i: &mut Info, px: &[u32], ww: i32, hh: i32, at: &dyn Fn(i32, i3
         let dir = comum_em(xr - (30.0 * sc) as i32, xr);
         // o lado à mostra fica com a leitura da tela (sample_bar), que é a cor de agora
         let (ve, vd) = pontos_a_mostra(i);
-        let lc = if ve { i.left_color } else { esq.map(bgr_to_cor).unwrap_or(i.left_color) };
+        // (com o gancho das abas, o ponto da esquerda cai na 1ª aba: ver sample_bar)
+        let lc = if gancho_vivo() {
+            if vd { i.right_color } else { dir.map(bgr_to_cor).unwrap_or(i.right_color) }
+        } else if ve {
+            i.left_color
+        } else {
+            esq.map(bgr_to_cor).unwrap_or(i.left_color)
+        };
         let rc = if vd { i.right_color } else { dir.map(bgr_to_cor).unwrap_or(i.right_color) };
         if lc != i.left_color || rc != i.right_color {
             i.left_color = lc;
