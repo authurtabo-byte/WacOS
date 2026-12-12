@@ -529,6 +529,11 @@ pub fn gpu_end_sujo(s: &mut GpuSurface, sujo: Option<RECT>) {
 static GPU_FALHAS: AtomicU32 = AtomicU32::new(0);
 /// geração do dispositivo: gpu_recria aumenta; as superfícies com geração velha refazem a swap chain
 static GPU_GER: AtomicU32 = AtomicU32::new(0);
+/// a geração do dispositivo da interface: o conteúdo desenhado dentro do vidro (backdrop::content_begin) usa o
+/// dispositivo D2D dela e refaz a superfície quando ela muda
+pub fn gpu_geracao() -> u32 {
+    GPU_GER.load(Ordering::Relaxed)
+}
 /// O dispositivo novo sem passar pelo compartilhado do processo (comum::gpu: quem registrou primeiro ficou com o
 /// morto). Volta false se nem a placa da tela, nem o padrão, nem o WARP criaram: aí o abort continua valendo.
 fn gpu_recria() -> bool {
