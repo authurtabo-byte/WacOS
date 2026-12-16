@@ -605,7 +605,11 @@ pub fn unified_bar(h: HWND) -> i32 {
 }
 pub fn chromium_native_frame(h: HWND) -> bool {
     match exe_name().as_str() {
-        "chrome.exe" => !window_text(h).ends_with(" - Google Chrome"),
+        // o Helium também se chama chrome.exe, mas o título termina em " - Helium"
+        "chrome.exe" => {
+            let t = window_text(h);
+            !t.ends_with(" - Google Chrome") && !t.ends_with(" - Helium")
+        }
         _ => false,
     }
 }
