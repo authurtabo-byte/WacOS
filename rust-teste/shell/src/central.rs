@@ -1727,7 +1727,7 @@ fn local_symbol_half(grande: bool, name: &str) -> f32 {
         "proprio.organizador" | "rectangle.on.rectangle" if grande => 15.0,
         _ if grande => T_CAP / 2.0 * 0.42,
         "wifi" => 11.2,
-        "moon.fill" => 10.1,
+        "moon.fill" => 9.75,
         _ => 12.0,
     }
 }
@@ -3409,7 +3409,9 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 return;
             }
         }
-        let (w, h) = if r > 24.0 { (14.0, 11.0) } else { (10.0, 10.0) };
+        let (w, h) = if r > 24.0 { (14.0, 11.0) }
+            else if golden && sy == "moon.fill" { (9.75, 9.75) }
+            else { (10.0, 10.0) };
         sym_peso(dc, &br, sy, fb, quadro(w, h), tinta, 0.0);
     };
     let hit = |id: HitId, r: RectF, arg: i32| c().hits.push(Hit { id, r, arg });
@@ -3447,7 +3449,7 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             circle_btn(cc, 18.0, on, icon, fb, on_color);
             let (tx, tr_x, ink) = (r.left + 56.0, r.right - 10.0, col(1.0, 1.0, 1.0, 0.85));
             if sub.is_empty() {
-                text(dc, &br, title, rf(tx, r.top, tr_x, r.bottom), &crate::central_electron_skin::formats().focus, ink);
+                text(dc, &br, title, rf(tx, r.top, tr_x, r.bottom), &crate::central_electron_skin::formats().focus, col(1.0, 1.0, 1.0, 0.80));
             } else if btn == HitId::Airdrop && ui::text_width(&tf_small, sub) > 54.0 {
                 // A legenda de três linhas fica centralizada na cápsula, sem reduzir a fonte.
                 text(dc, &br, title, rf(tx, cc.y - 21.5, tr_x, cc.y - 6.5), &tf_bold, ink);
@@ -3461,7 +3463,8 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
                 }
             } else {
                 text(dc, &br, title, rf(tx, cc.y - 16.5, tr_x, cc.y + 0.5), &tf_bold, ink);
-                text(dc, &br, sub, rf(tx, cc.y + 1.0, tr_x, cc.y + 16.0), &tf_small, wt2());
+                // Nas cápsulas Golden Gate, o estado usa branco cheio como na referência.
+                text(dc, &br, sub, rf(tx, cc.y + 1.0, tr_x, cc.y + 16.0), &tf_small, wt());
             }
             hit(btn, rf(cc.x - 22.0, cc.y - 22.0, cc.x + 22.0, cc.y + 22.0), -1);
             if txt != btn {
@@ -3543,7 +3546,8 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             for (_, b) in &buttons {
                 row_feedback(dc, &br, *b, false);
             }
-            let (skip, play) = if st.has_media { (wt(), wt()) } else { (col(1.0, 1.0, 1.0, 0.44), col(1.0, 1.0, 1.0, 0.62)) };
+            // Sem mídia, a referência mantém os comandos discretos, abaixo do título.
+            let (skip, play) = if st.has_media { (wt(), wt()) } else { (col(1.0, 1.0, 1.0, 0.25), col(1.0, 1.0, 1.0, 0.36)) };
             let voltar = symbol_box("backward.fill", content.previous, 22.0, 12.0);
             if crate::central_electron_skin::has_local_icon("backward.fill") {
                 sym(dc, &br, "backward.fill", 0xE892, voltar, skip);
@@ -3621,6 +3625,11 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
         if golden {
             piece(r, 26.0, pieces);
             text(dc, &br, label, metrics.label, &crate::central_electron_skin::formats().bar, wt());
+            if inside(&r, c().hover) {
+                let arrow_right = r.right - if output { 60.0 } else { 14.0 };
+                sym(dc, &br, "chevron.right", 0xE76C,
+                    rf(arrow_right - 8.0, r.top + 10.0, arrow_right, r.top + 20.0), col(1.0, 1.0, 1.0, 0.80));
+            }
         } else {
             // medidas do AX do macOS 26 (CONTROL-CENTER.md, "Tela e Som"): canto 24 (arco do contorno nas duas
             // capturas; era 26); rótulo a 16 pt e centrado a 18,5 do alto; trilho de 4 pt centrado a 42 do alto.
@@ -3668,7 +3677,10 @@ unsafe fn paint_tahoe_on(dc: &ID2D1DeviceContext, k: f32, w_: f32, fade: f32, pi
             }
             let prs = cs.k_press[ki].clamp(0.0, 1.0);
             let gr = 1.0 + (KN_LENS - 1.0) * prs;
-            let (kw, kh) = (KN_W * gr * (1.0 + cs.k_stretch[ki]), KN_H * gr * (1.0 - cs.k_stretch[ki] * 0.35));
+            // Golden Gate: desenho de 18 × 14, mantendo a área de arraste existente.
+            let base_w=if golden {crate::central_electron_skin::THUMB_WIDTH} else {KN_W};
+            let base_h=if golden {crate::central_electron_skin::THUMB_HEIGHT} else {KN_H};
+            let (kw, kh) = (base_w * gr * (1.0 + cs.k_stretch[ki]), base_h * gr * (1.0 - cs.k_stretch[ki] * 0.35));
             let krad = kh / 2.0;
             let kr = rf(kx - kw / 2.0, cy - kh / 2.0, kx + kw / 2.0, cy + kh / 2.0);
             let krr = comum::rr(kr, krad, krad);
@@ -5491,6 +5503,21 @@ pub fn test_interactive(frosted: bool) -> i32 {
         if !c().open { return 1; }
         // A thread timer guarantees the exit check runs even if a closed window produces no more messages.
         let heartbeat = SetTimer(None, 0, 100, None);
+        // Os Ajustes avisam o Shell instalado. A prévia acompanha somente a tinta,
+        // com leitura fora da interface e fila limitada, preservando seu tema local.
+        let (tint_tx, tint_rx) = std::sync::mpsc::sync_channel(1);
+        let tint_worker = std::thread::Builder::new().name("central-previa-ajustes".into()).spawn(move || {
+            loop {
+                if let Ok(values) = comum::ajustes::ler(&comum::data_path("ajustes.txt")) {
+                    let value = values.get("vidro_tinta").cloned().unwrap_or_else(|| "0.5".into());
+                    if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = tint_tx.try_send(value) { break; }
+                } else if tint_tx.try_send(String::new()).is_err_and(|e| matches!(e, std::sync::mpsc::TrySendError::Disconnected(_))) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        if let Err(error) = tint_worker { log!("central prévia: leitura dos ajustes indisponível: {error}"); }
         let started = GetTickCount64();
         let mut msg = MSG::default();
         let mut result = 0;
@@ -5500,7 +5527,15 @@ pub fn test_interactive(frosted: bool) -> i32 {
                 if status < 0 { result = 1; }
                 break;
             }
-            if msg.message == shell::WM_NA_INTERFACE {
+            if msg.message == WM_TIMER && msg.hwnd.0.is_null() && msg.wParam.0 == heartbeat {
+                if let Ok(value) = tint_rx.try_recv() {
+                    if value.parse::<f32>().is_ok_and(|v| v.is_finite()) && shell::setting_temporario("vidro_tinta", value) {
+                        backdrop::reload();
+                        ajustes_mudaram();
+                        log!("central prévia: vidro_tinta={}", backdrop::current().tint_k);
+                    }
+                }
+            } else if msg.message == shell::WM_NA_INTERFACE {
                 shell::roda_na_interface(msg.lParam);
             } else {
                 let _ = TranslateMessage(&msg);
@@ -5808,7 +5843,16 @@ pub fn foto(tela_w: f32, detalhe: Option<&str>, editando: bool) {
             if crate::foto::central_referencia_ponte() {
                 s.radio[1]=0; s.airdrop=0; s.bright=0.41; s.volume=0.78;
             }
+            if crate::foto::central_referencia_macmost() {
+                // Dados e hover da gravação, apenas na foto; nenhuma ação nos dispositivos.
+                s.ssid="Megadodo".into(); s.volume=0.45;
+                s.bright=if backdrop::current().tint_k>0.9 {0.54} else {0.50};
+            }
         });
+        if crate::foto::central_referencia_macmost() && backdrop::current().tint_k>0.9 {
+            cs.k_hover[0]=1.0;
+            cs.hover=pt(T_M+30.0,T_M+4.0*(T_CAP+T_G)+16.0);
+        }
     }
     cs.open = true;
     cs.editing = editando && tahoe();

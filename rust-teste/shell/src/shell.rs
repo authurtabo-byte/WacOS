@@ -234,6 +234,14 @@ fn display_filter_matches_only_whole_device_names() {
 pub fn setting(key: &str, def: &str) -> String {
     SETTINGS.read().unwrap().get(key).cloned().unwrap_or_else(|| def.to_string())
 }
+/// Ajuste temporário da prévia, sem colocar nenhuma gravação na fila.
+pub(crate) fn setting_temporario(key: &str, value: String) -> bool {
+    let mut settings = SETTINGS.write().unwrap();
+    if settings.get(key) == Some(&value) { return false; }
+    settings.insert(key.to_string(), value);
+    GERACAO.fetch_add(1, Ordering::Relaxed);
+    true
+}
 fn app_matches(list: &str, path: &str) -> bool {
     let name = path.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
     !name.is_empty() && list.split('|').any(|item| item == name)

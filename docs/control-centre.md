@@ -100,10 +100,24 @@ tone, because the skin's text is always white. The Edit Controls pill follows it
 translated label (`edit_pill`, used by both glass and ink) and is hidden while editing.
 
 The glass follows the Liquid Glass slider in Settings > Appearance (`vidro_tinta`).
-`glass_strength` turns it into two values: the left half removes the grey coating and
-sharpens the image behind the glass, the right half fades in a solid grey. The middle
-(0.5) is the original material. The HLSL repeats the same equations, so change both.
-The solid grey is dark in light mode too, because the labels are always white.
+The local MacMost calibration controls blur, edge refraction and a light neutral
+tint. Clear and middle positions retain similar backdrop colour; maximum tint
+diffuses detail and gently mutes colour without introducing a solid grey endpoint.
+The HLSL repeats the CPU equations, so change both together.
+
+The MacMost calibration adjusts the face tone, coloured reflections and lower rim
+in both CPU and GPU paths. Increasing tint also diffuses background detail and
+reduces edge refraction; the filter LOD stays within the four available mip levels.
+Golden Gate's Focus label/icon, inactive media controls, slider thumbs and hover chevrons use
+the calibrated metrics; input hit targets retain their existing bounds.
+
+`--referencia-central-macmost` supplies fixed device values and slider hover for
+photo comparisons, alongside `--referencia-central` and `--referencia-central-ponte`.
+It does not write settings or act on real devices.
+
+The standalone `--test-control-centre` preview follows saved `vidro_tinta` changes
+within about 200 ms, with file reads on a background worker and repaint on its UI
+thread. Its forced Golden Gate/refraction settings remain local to the preview.
 
 The symbols are WacOS's own, at the same sizes as the stock panel. No icon artwork is
 built into the skin.
