@@ -535,6 +535,12 @@ fn profile(s: Surface, dark: bool) -> Profile {
         if s.kind == Kind::Media { p.top_width = 0.65; }
         p.lip_width = if s.kind == Kind::Wide { 0.43 } else { 0.5 };
     }
+    // Aro mais legível em tamanho real, sem alterar a transmissão da face.
+    // O mesmo perfil alimenta o oráculo CPU e o material GPU.
+    p.top_width *= 1.25;
+    p.lip_width *= 1.20;
+    p.specular *= 1.20;
+    p.rim_tone[1] = (p.rim_tone[1] + 0.15).min(1.2);
     p
 }
 

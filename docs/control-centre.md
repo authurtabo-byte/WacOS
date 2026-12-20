@@ -115,6 +115,10 @@ the calibrated metrics; input hit targets retain their existing bounds.
 photo comparisons, alongside `--referencia-central` and `--referencia-central-ponte`.
 It does not write settings or act on real devices.
 
+The standalone `--test-control-centre` preview follows saved `vidro_tinta` changes
+within about 200 ms, with file reads on a background worker and repaint on its UI
+thread. Its forced Golden Gate/refraction settings remain local to the preview.
+
 The symbols are WacOS's own, at the same sizes as the stock panel. No icon artwork is
 built into the skin.
 

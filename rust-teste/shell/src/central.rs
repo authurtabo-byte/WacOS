@@ -5503,6 +5503,21 @@ pub fn test_interactive(frosted: bool) -> i32 {
         if !c().open { return 1; }
         // A thread timer guarantees the exit check runs even if a closed window produces no more messages.
         let heartbeat = SetTimer(None, 0, 100, None);
+        // Os Ajustes avisam o Shell instalado. A prévia acompanha somente a tinta,
+        // com leitura fora da interface e fila limitada, preservando seu tema local.
+        let (tint_tx, tint_rx) = std::sync::mpsc::sync_channel(1);
+        let tint_worker = std::thread::Builder::new().name("central-previa-ajustes".into()).spawn(move || {
+            loop {
+                if let Ok(values) = comum::ajustes::ler(&comum::data_path("ajustes.txt")) {
+                    let value = values.get("vidro_tinta").cloned().unwrap_or_else(|| "0.5".into());
+                    if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = tint_tx.try_send(value) { break; }
+                } else if tint_tx.try_send(String::new()).is_err_and(|e| matches!(e, std::sync::mpsc::TrySendError::Disconnected(_))) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+        if let Err(error) = tint_worker { log!("central prévia: leitura dos ajustes indisponível: {error}"); }
         let started = GetTickCount64();
         let mut msg = MSG::default();
         let mut result = 0;
@@ -5512,7 +5527,15 @@ pub fn test_interactive(frosted: bool) -> i32 {
                 if status < 0 { result = 1; }
                 break;
             }
-            if msg.message == shell::WM_NA_INTERFACE {
+            if msg.message == WM_TIMER && msg.hwnd.0.is_null() && msg.wParam.0 == heartbeat {
+                if let Ok(value) = tint_rx.try_recv() {
+                    if value.parse::<f32>().is_ok_and(|v| v.is_finite()) && shell::setting_temporario("vidro_tinta", value) {
+                        backdrop::reload();
+                        ajustes_mudaram();
+                        log!("central prévia: vidro_tinta={}", backdrop::current().tint_k);
+                    }
+                }
+            } else if msg.message == shell::WM_NA_INTERFACE {
                 shell::roda_na_interface(msg.lParam);
             } else {
                 let _ = TranslateMessage(&msg);
