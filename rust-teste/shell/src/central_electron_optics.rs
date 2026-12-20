@@ -44,17 +44,6 @@ impl Default for Options {
     }
 }
 
-/// O controle "Liquid Glass" dos Ajustes (vidro_tinta): 0 = transparente, 1 = opaco. No meio os dois valores são zero e
-/// o material é o desenho original. Devolve (transparência, véu); as mesmas contas estão no HLSL.
-pub(crate) fn glass_strength(amount: f32) -> (f32, f32) {
-    let amount = if amount.is_finite() { sat(amount) } else { 0.5 };
-    ((1.0 - 2.0 * amount).max(0.0), 0.88 * (2.0 * amount - 1.0).max(0.0))
-}
-/// A cor do véu. O texto da Central é branco nos dois modos, então o véu claro também é um cinza escuro o bastante.
-fn veil(dark: f32) -> f32 {
-    mix(0.34, 0.17, dark)
-}
-
 type Rgb = [f32; 3];
 #[inline]
 fn sat(x: f32) -> f32 {
@@ -424,13 +413,22 @@ impl Texture {
         )
     }
 }
-fn diffuse(scene: &Texture, s: Surface, dpr: f32) -> Image {
+/// Calibração das capturas MacMost: o extremo tingido difunde mais o fundo.
+/// Em DIP, compartilhado com a GPU; os ícones e textos não passam por este filtro.
+pub(crate) fn material_blur(amount: f32) -> f32 {
+    mix(2.2, 3.2, smooth(0.0, 0.5, amount)) + 8.8 * smooth(0.5, 1.0, amount)
+}
+pub(crate) fn refraction_strength(amount: f32) -> f32 {
+    mix(1.0, 0.2, smooth(0.5, 1.0, amount))
+}
+fn diffuse(scene: &Texture, s: Surface, dpr: f32, amount: f32) -> Image {
     let [bx, by, w, h] = s.bounds();
     let crop = [bx - 48.0, by - 48.0, w + 96.0, h + 96.0];
     let bw = (crop[2] * dpr).ceil().max(1.0) as usize;
     let bh = (crop[3] * dpr).ceil().max(1.0) as usize;
-    let step = 2.2 / 1.99;
-    let lod = (step * dpr).log2().max(0.0);
+    let step = material_blur(amount) / 1.99;
+    // O compositor mantém quatro níveis de mip, inclusive em DPI alto.
+    let lod = (step * dpr).log2().clamp(0.0, 3.0);
     let mut weights = [0.0; 13];
     let mut total = 0.0;
     for (j, v) in weights.iter_mut().enumerate() {
@@ -492,9 +490,11 @@ struct Profile {
     highlight_range: [f32; 2],
     top_width: f32,
     lip_width: f32,
+    /// Ganho e branco do aro superior colorido; branco inferior claro/tingido.
+    rim_tone: [f32; 4],
 }
-fn profile(s: Surface) -> Profile {
-    match s.kind {
+fn profile(s: Surface, dark: bool) -> Profile {
+    let mut p = match s.kind {
         Kind::Media => Profile {
             reflection: [1.5, 0.5, 0.4, 0.4],
             dark_fade: [0.9985, 1.0, 1.0],
@@ -502,8 +502,9 @@ fn profile(s: Surface) -> Profile {
             glow: [1.0, 1.8, 1.6],
             gain: [1.15, 1.25, 1.15, 1.18],
             highlight_range: [0.0, 0.0],
-            top_width: 0.65,
-            lip_width: 0.5,
+            top_width: 0.85,
+            lip_width: 0.6,
+            rim_tone: [1.5, 1.0, 0.49, 0.34],
         },
         Kind::Round => Profile {
             reflection: [1.5, 0.35, 0.4, 0.2],
@@ -513,19 +514,28 @@ fn profile(s: Surface) -> Profile {
             gain: [1.0, 1.2, 1.0, 1.1],
             highlight_range: [0.45, 0.9],
             top_width: 0.65,
-            lip_width: 0.5,
+            lip_width: 0.6,
+            rim_tone: [1.15, 0.2, 0.35, 0.20],
         },
         _ => Profile {
             reflection: if s.kind == Kind::Wide { [2.0, 0.7, 0.8, 0.0] } else { [0.8, 0.45, 0.8, 0.0] },
             dark_fade: [0.9985, 1.0, 0.4],
-            specular: if s.kind == Kind::Pill { 0.5 } else { 0.35 },
+            specular: if s.kind == Kind::Pill { 0.65 } else { 0.28 },
             glow: [2.0, 1.8, if s.kind == Kind::Pill { 0.0 } else { 1.6 }],
             gain: [1.0, 1.2, 1.0, 1.3],
             highlight_range: [0.45, 0.9],
             top_width: if s.kind == Kind::Wide { 0.45 } else { 0.46 },
-            lip_width: if s.kind == Kind::Wide { 0.43 } else { 0.5 },
+            lip_width: if s.kind == Kind::Wide { 0.43 } else { 0.6 },
+            rim_tone: if s.kind == Kind::Wide { [1.5, 0.8, 0.0, 0.0] } else { [1.0, 0.075, 0.72, 0.22] },
         },
+    };
+    // Os novos reflexos foram medidos na aparência clara; conservar o perfil escuro.
+    if dark {
+        p.specular = match s.kind { Kind::Pill => 0.5, Kind::Wide | Kind::Round => 0.35, Kind::Media => 0.15 };
+        if s.kind == Kind::Media { p.top_width = 0.65; }
+        p.lip_width = if s.kind == Kind::Wide { 0.43 } else { 0.5 };
     }
+    p
 }
 
 /// Constantes do mesmo material para o caminho GPU; sem cópia de perfis no shader.
@@ -539,14 +549,15 @@ pub(crate) struct GpuSurface {
     pub glow_top: [f32;4],
     pub gain: [f32;4],
     pub range_lip: [f32;4],
+    pub rim_tone: [f32;4],
 }
 impl GpuSurface {
-    pub(crate) fn new(s: Surface) -> Self {
-        let p=profile(s);
+    pub(crate) fn new(s: Surface, dark: bool) -> Self {
+        let p=profile(s, dark);
         Self {rect:s.bounds(),params:[s.radius(),s.power(),match s.kind {Kind::Media=>0.0,Kind::Pill=>1.0,Kind::Round=>2.0,Kind::Wide=>3.0},if s.kind==Kind::Wide {5.0}else{3.0}],
             reflection:p.reflection,fade_specular:[p.dark_fade[0],p.dark_fade[1],p.dark_fade[2],p.specular],
             glow_top:[p.glow[0],p.glow[1],p.glow[2],p.top_width],gain:p.gain,
-            range_lip:[p.highlight_range[0],p.highlight_range[1],p.lip_width,0.0]}
+            range_lip:[p.highlight_range[0],p.highlight_range[1],p.lip_width,0.0],rim_tone:p.rim_tone}
     }
 }
 pub(crate) fn gpu_splines() -> [[f32;4];18] {
@@ -642,7 +653,7 @@ impl<'a> Material<'a> {
             dpr,
             brightness,
             saturation: chroma(average) / luma(average).max(0.08),
-            profile: profile(s),
+            profile: profile(s, options.dark),
             options,
         }
     }
@@ -658,7 +669,7 @@ impl<'a> Material<'a> {
             .sample(x * self.dpr - 0.5, y * self.dpr - 0.5, 0.0)
     }
     fn ray(&self, x: f32, y: f32, n: [f32; 2], depth: f32) -> Rgb {
-        let sag = curved_sag(depth);
+        let sag = curved_sag(depth) * refraction_strength(self.options.amount);
         Self::soft_at(self.soft, self.s, x - n[0] * sag, y - n[1] * sag)
     }
     fn shade(&self, x: f32, y: f32, g: [f32; 3], density: f32) -> [f32; 4] {
@@ -710,33 +721,36 @@ impl<'a> Material<'a> {
         } else {
             diffused = self.ray(x, y, n, depth)
         }
-        let (clear, solid) = glass_strength(self.options.amount);
-        if clear > 0.0 {
-            // menos difusão no miolo; a borda, onde a lente comprime a imagem, continua suave
-            let sag = curved_sag(depth);
-            let sharp = self.sample(x - nx * sag, y - ny * sag);
-            let k = 0.85 * clear * smooth(0.0, 14.4, depth);
-            for i in 0..3 {
-                diffused[i] = mix(diffused[i], sharp[i], k)
-            }
-        }
         let response = luma(diffused);
         let dark = if self.options.dark { 1.0 } else { 0.0 };
         let amount = sat(self.options.amount);
-        let dimming = smooth(0.70, 0.99, response) * (0.10 + 0.08 * amount + 0.02 * dark);
+        // O slider muda a cobertura abaixo; não deve escurecer o fundo claro
+        // novamente, senão as faces sobre janelas brancas perdem o tom da referência.
+        let dimming = smooth(0.70, 0.99, response) * (0.10 + 0.02 * dark);
         let lift = (1.0 - smooth(0.08, 0.20, response))
-            * mix(0.025 + 0.060 * amount, 0.018 + 0.047 * amount, dark);
+            * mix(0.025, 0.018, dark);
         let mut c = blend(scale(diffused, 1.0 - dimming), [1.0; 3], lift);
         let luminance = luma(c);
         // A referência Golden Gate comprime mais a luminância dos fundos claros;
         // o véu continua neutro e cede à cromaticidade, sem uma paleta por papel.
-        let coating = 0.34 / (1.0 + (self.saturation - 0.30).max(0.0) * 4.0);
-        // transparente: sem a camada cinza, menos nos fundos claros, onde ela segura a leitura do texto branco
-        let coating = coating * (1.0 - clear * (1.0 - 0.7 * smooth(0.45, 0.80, luminance)));
+        let coating = if matches!(self.s.kind, Kind::Pill | Kind::Round) && !self.options.dark {
+            // Cápsulas e círculos claros mantêm o véu sobre fundos saturados:
+            // evita o dourado excessivo e as faixas quase pretas dentro de Foco.
+            0.34
+        } else {
+            0.34 / (1.0 + (self.saturation - 0.30).max(0.0) * 4.0)
+        };
         let light = mix(luminance, 0.315, coating);
         for k in 0..3 {
-            c[k] = mix(sat(light + (c[k] - luminance) * 1.2), veil(dark), solid)
+            c[k] = sat(light + (c[k] - luminance) * 1.1)
         }
+        // Calibrado nas faces da Central do macOS 27 (MacMost, 1:21/2:31/2:41):
+        // claro e centro preservam a cor; o extremo acrescenta só um véu leve.
+        // A correção do piso remove o excesso de luminosidade sem tingir o aro.
+        let tint = 0.075 * smooth(0.5, 1.0, amount)
+            / (1.0 + (self.saturation - 0.30).max(0.0) * 4.0);
+        c = blend(c.map(|v| sat(v - 0.013)), [0.53; 3], tint);
+        if self.s.kind == Kind::Media { c = c.map(|v| sat(v - 0.012)); }
         let pill = self.s.w > self.s.h * 1.6;
         let wide = pill && self.s.w > self.s.h * 3.0;
         let mut strength = mix(0.26, 0.46, smooth(0.3, 0.6, self.brightness));
@@ -747,7 +761,7 @@ impl<'a> Material<'a> {
             strength *= 1.0 - 0.08 * up * darkface;
             span *= 1.0 - 0.10 * up * darkface
         }
-        let glow = strength * (-depth / span.max(1e-6)).exp() * smooth(0.15, 0.40, depth);
+        let glow = 0.8 * strength * (-depth / span.max(1e-6)).exp() * smooth(0.15, 0.40, depth);
         let reflected = self.sample(x, y);
         let mut glow_light = [0.0; 3];
         for k in 0..3 {
@@ -762,7 +776,13 @@ impl<'a> Material<'a> {
         let top_width = p.top_width * corner_spread;
         let mut lip = sat(rim_coverage(d, -0.10, top_width, aa) / cover.max(0.001));
         let shoulder = (-depth / 1.2).exp();
-        let mut lower = 0.98 * (-((depth - 0.20) / p.lip_width).powi(2)).exp() + 0.025 * shoulder;
+        // Reflexo inferior dentro do vidro, integrado na parte coberta do pixel.
+        let lower_center = if wide { 0.20 } else { 0.60 };
+        let mut lower = if self.options.dark {
+            0.98 * (-((depth - 0.20) / p.lip_width).powi(2)).exp()
+        } else {
+            0.98 * (rim_coverage(d, -lower_center, p.lip_width, aa) / cover.max(0.001)).min(1.0)
+        } + 0.025 * shoulder;
         if pill && !wide {
             lip = mix(
                 lip,
@@ -789,9 +809,22 @@ impl<'a> Material<'a> {
             + side * if matches!(self.s.kind, Kind::Pill | Kind::Round) { 0.0 } else { 0.18 * (-((depth - 0.40) / 0.35).powi(2)).exp() }
             + down.powf(2.5) * lower * bottom_gain);
         let mut rim_light = [0.0; 3];
+        // A referência preserva o brilho branco nos fundos neutros, mas nos
+        // coloridos troca o excesso de glint superior por uma reflexão inferior.
+        let colored = if self.options.dark { 0.0 } else {
+            smooth(0.25, 0.65, self.saturation)
+                * if self.s.kind == Kind::Pill { 1.0 - 0.3 * smooth(0.5, 1.0, amount) } else { 1.0 }
+        };
+        let top_gain = mix(1.8, p.rim_tone[0], colored);
+        let neutral_white = if !self.options.dark && matches!(self.s.kind, Kind::Pill | Kind::Round) { 1.2 } else { 1.0 };
+        let top_white = mix(neutral_white, p.rim_tone[1], colored);
+        let lower_white = if self.options.dark { 0.0 } else {
+            mix(p.rim_tone[2], p.rim_tone[3], smooth(0.5, 1.0, amount))
+        };
         for k in 0..3 {
-            rim_light[k] = sat((reflected[k] * 1.8 + 0.05) * (1.0 - 0.10 * down));
-            rim_light[k] = mix(rim_light[k], 1.0, sat(p.specular * up.powi(8) * lip))
+            rim_light[k] = sat((reflected[k] * mix(1.8, top_gain, up.powi(4)) + 0.05) * (1.0 - 0.10 * down));
+            rim_light[k] = mix(rim_light[k], 1.0,
+                sat(p.specular * top_white * up.powi(8) * lip + lower_white * down.powi(8) * lower))
         }
         let exposure = if p.highlight_range[1] > p.highlight_range[0] {
             1.0 - smooth(p.highlight_range[0], p.highlight_range[1], luma(rim_light))
@@ -958,7 +991,7 @@ pub(crate) fn render_prepared_with_options(
         if p.scene_width != width || p.scene_height != height {
             return None;
         }
-        let soft = diffuse(&scene, p.surface, p.dpr);
+        let soft = diffuse(&scene, p.surface, p.dpr, options.amount);
         let material = Material::new(p.surface, &scene, &soft, p.dpr, options);
         let mut pixels = vec![0u8; p.width as usize * p.height as usize * 4];
         for (index, samples) in p.geometry.chunks_exact(p.grid * p.grid).enumerate() {
@@ -1017,6 +1050,83 @@ pub(crate) fn render(
 mod tests {
     use super::*;
     #[test]
+    fn tinted_diffusion_suppresses_background_detail_without_changing_flat_colors() {
+        let s = Surface { x: 14.0, y: 12.0, w: 100.0, h: 48.0, kind: Kind::Pill };
+        let pixels = (0..128 * 80).map(|p| [if (p % 128) / 8 % 2 == 0 { 0.2 } else { 0.8 }; 3]).collect();
+        let scene = Texture::new(Image { w: 128, h: 80, pixels }, 3.0);
+        let mut variances = Vec::new();
+        for amount in [0.0, 0.5, 1.0] {
+            let soft = diffuse(&scene, s, 1.0, amount);
+            let values = (30..100).map(|x| Material::soft_at(&soft, s, x as f32, 36.0)[0]).collect::<Vec<_>>();
+            let mean = values.iter().sum::<f32>() / values.len() as f32;
+            variances.push(values.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / values.len() as f32);
+        }
+        assert!(variances[1] < variances[0] && variances[2] < variances[1] * 0.25,
+            "tinted glass must diffuse background stripes: {variances:?}");
+        let flat = Texture::new(Image { w: 128, h: 80, pixels: vec![[0.4; 3]; 128 * 80] }, 3.0);
+        for amount in [0.0, 0.5, 1.0] {
+            let soft = diffuse(&flat, s, 1.0, amount);
+            assert!((Material::soft_at(&soft, s, 64.0, 36.0)[0] - 0.4).abs() < 0.005);
+        }
+    }
+    #[test]
+    fn refraction_flattens_toward_tinted_and_stays_local_to_the_rim() {
+        let s = Surface { x: 64.0, y: 64.0, w: 128.0, h: 64.0, kind: Kind::Pill };
+        let soft = Image { w: 224, h: 160,
+            pixels: (0..224 * 160).map(|p| [(p / 224) as f32 / 159.0; 3]).collect() };
+        let scene = Texture::new(soft.clone(), 3.0);
+        let straight = Material::soft_at(&soft, s, 128.0, 66.0)[0];
+        let mut shifts = Vec::new();
+        for amount in [0.0, 0.5, 1.0] {
+            let material = Material::new(s, &scene, &soft, 1.0, Options { dark: false, amount });
+            shifts.push((material.ray(128.0, 66.0, [0.0, -1.0], 2.0)[0] - straight).abs());
+            assert!((material.ray(128.0, 96.0, [0.0, -1.0], 32.0)[0]
+                - Material::soft_at(&soft, s, 128.0, 96.0)[0]).abs() < 1e-6);
+        }
+        assert!(shifts[0] >= shifts[1] && shifts[1] > shifts[2] && shifts[2] < shifts[0] * 0.5,
+            "tinted edge must bend the landmark less: {shifts:?}");
+    }
+    #[test]
+    fn default_tint_does_not_double_dim_bright_window_backdrops() {
+        let (w, h) = (128, 80);
+        let s = Surface { x: 14.0, y: 12.0, w: 100.0, h: 48.0, kind: Kind::Pill };
+        let prepared = prepare(w, h, &[s], 1.0);
+        let rgba = [235, 235, 235, 255].repeat((w * h) as usize);
+        for dark in [false, true] {
+            let clear = render_prepared_with_options(&rgba, w, h, &prepared, Options { dark, amount: 0.0 });
+            let default = render_prepared_with_options(&rgba, w, h, &prepared, Options { dark, amount: 0.5 });
+            let i = ((36 - clear[0].y) as u32 * clear[0].width + (64 - clear[0].x) as u32) as usize * 4;
+            for channel in 0..3 {
+                assert!((clear[0].pixels[i + channel] as i16 - default[0].pixels[i + channel] as i16).abs() <= 2,
+                    "default must preserve the clear state's bright-window tone");
+            }
+        }
+    }
+    #[test]
+    fn slider_tint_progressively_mutes_colored_backdrops() {
+        let (w, h) = (128, 80);
+        let s = Surface { x: 14.0, y: 12.0, w: 100.0, h: 48.0, kind: Kind::Pill };
+        let prepared = prepare(w, h, &[s], 1.0);
+        for color in [[20, 170, 210, 255], [220, 90, 30, 255]] {
+            let rgba = color.repeat((w * h) as usize);
+            for dark in [false, true] {
+                let mut chromas = Vec::new();
+                for amount in [0.0, 0.5, 1.0] {
+                    let layers = render_prepared_with_options(&rgba, w, h, &prepared, Options { dark, amount });
+                    let layer = &layers[0];
+                    let i = ((36 - layer.y) as u32 * layer.width + (64 - layer.x) as u32) as usize * 4;
+                    let pixel = &layer.pixels[i..i + 4];
+                    assert_eq!(pixel[3], 255);
+                    chromas.push((pixel[..3].iter().max().unwrap() - pixel[..3].iter().min().unwrap()) as f32);
+                }
+                assert!((chromas[1] - chromas[0]).abs() <= 3.0,
+                    "clear and default must preserve similar backdrop color: {chromas:?}");
+                assert!(chromas[2] < chromas[1] * 0.995 && chromas[2] > chromas[1] * 0.85,
+                    "maximum tint must gently mute rather than erase backdrop color: {chromas:?}");
+            }
+        }
+    }
+    #[test]
     fn one_x_curved_rim_matches_dense_pixel_integration() {
         let (w,h)=(128,80);
         let s=Surface{x:14.13,y:12.21,w:100.0,h:48.0,kind:Kind::Pill};
@@ -1024,7 +1134,7 @@ mod tests {
         let layers=render(&rgba,w as u32,h as u32,&[s],1.0);
         let layer=&layers[0];
         let scene=Texture::new(Image{w,h,pixels:vec![[128.0/255.0;3];w*h]},3.0);
-        let soft=diffuse(&scene,s,1.0);
+        let soft=diffuse(&scene,s,1.0,Options::default().amount);
         let material=Material::new(s,&scene,&soft,1.0,Options::default());
         let mut error=0.0;
         let mut maximum=0.0_f32;
@@ -1112,47 +1222,6 @@ mod tests {
             assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3])
         }
         assert!(render(&[], 96, 80, &[s], 1.5).is_empty())
-    }
-    /// O miolo de um botão sobre listras verticais de 8 px, ou sobre uma cor só.
-    fn centre_pixels(amount: f32, dark: bool, a: u8, b: u8) -> Vec<u8> {
-        let (w, h) = (200usize, 120usize);
-        let scene: Vec<u8> = (0..w * h)
-            .flat_map(|i| {
-                let v = if (i % w) / 8 % 2 == 0 { a } else { b };
-                [v, v, v, 255]
-            })
-            .collect();
-        let s = Surface { x: 30.0, y: 20.0, w: 140.0, h: 80.0, kind: Kind::Media };
-        let prepared = prepare(w as u32, h as u32, &[s], 1.0);
-        let layers = render_prepared_with_options(&scene, w as u32, h as u32, &prepared, Options { dark, amount });
-        let l = &layers[0];
-        let y = (60 - l.y) as usize;
-        (80..120).map(|x| l.pixels[(y * l.width as usize + (x - l.x) as usize) * 4]).collect()
-    }
-    #[test]
-    fn liquid_glass_slider_goes_from_clear_to_opaque() {
-        // o meio do controle é o material original, sem nenhuma das duas contas
-        assert_eq!(glass_strength(0.5), (0.0, 0.0));
-        assert_eq!(glass_strength(f32::NAN), (0.0, 0.0));
-        assert_eq!(glass_strength(-3.0), (1.0, 0.0));
-        assert_eq!(glass_strength(9.0).0, 0.0);
-        for dark in [false, true] {
-            let contrast = |amount| {
-                let p = centre_pixels(amount, dark, 60, 200);
-                (*p.iter().max().unwrap() - *p.iter().min().unwrap()) as i32
-            };
-            let levels = [0.0, 0.25, 0.5, 0.75, 1.0].map(contrast);
-            assert!(levels.windows(2).all(|w| w[0] > w[1]), "dark={dark} {levels:?}");
-            assert!(levels[4] * 4 < levels[2], "dark={dark} {levels:?}");
-        }
-    }
-    #[test]
-    fn opaque_glass_keeps_white_text_readable_on_a_white_desktop() {
-        for dark in [false, true] {
-            let v = *centre_pixels(1.0, dark, 255, 255).iter().max().unwrap() as f32 / 255.0;
-            let linear = ((v + 0.055) / 1.055).powf(2.4);
-            assert!(1.05 / (linear + 0.05) >= 4.5, "dark={dark} {v}");
-        }
     }
     #[test]
     fn parallel_canvases_preserve_compositing_order_and_filter_invalid_entries() {

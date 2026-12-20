@@ -1,13 +1,13 @@
 // Material Golden Gate: mesmas constantes e equações do oráculo Rust.
 // O fundo permanece em texturas GPU; nenhum quadro volta para a CPU.
 struct Surface {
-    float4 rect, params, reflection, fadeSpec, glowTop, gain, rangeLip;
+    float4 rect, params, reflection, fadeSpec, glowTop, gain, rangeLip, rimTone;
 };
 cbuffer Frame : register(b0) {
     float4 extent; // largura/altura em pixels, densidade, número de superfícies
     float4 groupRect;
     float4 tuning; // escuro, tinta, recorte superior em DIP, raio do kernel
-    float4 softInfo; // passo, LOD
+    float4 softInfo; // passo, LOD, força de refração, reservado
     float4 motion; // óptica, cobertura, dissolução, exposição da face
     float4 visibility; // exposição do aro, difusão ao redor, texto, reservado
     float4 splines[18];
@@ -158,7 +158,8 @@ float plateau(float d,float width,float pixel) {
     return saturate((integral+max(b-max(a,centre),0))/pixel);
 }
 float2 bentAt(Surface s,float2 p,float2 n,float depth) {
-    [branch]if(motion.x>=1){float cap=saturate(1-depth/14.4);return p-n*(80*(1-sqrt(max(1-cap*cap,0))));}
+    float refraction=softInfo.z;
+    [branch]if(motion.x>=1){float cap=saturate(1-depth/14.4);return p-n*(80*(1-sqrt(max(1-cap*cap,0))))*refraction;}
     float transition=1-motion.x;
     float section=lerp(14.4,min(s.rect.z,s.rect.w)*.5,transition*(1-smoothRange(.2,.8,-n.y)));
     float cap=saturate(1-depth/section),sag=80*(1-sqrt(max(1-cap*cap,0)));
@@ -167,7 +168,7 @@ float2 bentAt(Surface s,float2 p,float2 n,float depth) {
     shallow=lerp(shallow,lower,smoothRange(.2,.8,n.y));
     float lip=29.83108*(1-motion.z)*exp(-depth/lerp(2,1.5,positive(-n.y)));
     if(s.rect.z>s.rect.w*1.6&&s.rect.z<s.rect.w*3)lip*=1-.6*transition*smoothRange(.2,.8,n.y);
-    return p-n*lerp(sag,shallow+lip,transition);
+    return p-n*lerp(sag*refraction,shallow+lip,transition);
 }
 float3 ray(Surface s,float2 p,float2 n,float depth){return softAt(bentAt(s,p,n,depth));}
 float4 shade(Surface s,float2 stats,float2 p,float3 geometry,float density) {
@@ -180,26 +181,30 @@ float4 shade(Surface s,float2 stats,float2 p,float3 geometry,float density) {
     float3 diffused=ray(s,p,n,depth)*.375;float spread=.6*(1-smoothRange(7.2,14.4,depth));
     if(spread>.001){[unroll]for(int j=-2;j<=2;j++){if(j==0)continue;float offset=min(j*spread,depth);diffused+=ray(s,p+n*offset,n,max(depth-offset,0))*(abs(j)==1?.25:.0625);}}
     else diffused=ray(s,p,n,depth);
-    // Liquid Glass dos Ajustes: as contas de glass_strength/veil do oráculo Rust; no meio do controle as duas são zero
-    float amount=saturate(tuning.y),dark=tuning.x,clearness=max(1-2*amount,0),solid=.88*max(2*amount-1,0);
-    [branch]if(clearness>0)diffused=lerp(diffused,sceneAt(bentAt(s,p,n,depth)),.85*clearness*smoothRange(0,14.4,depth));
-    float response=luminance(diffused);
-    float dimming=smoothRange(.70,.99,response)*(.10+.08*amount+.02*dark);
-    float lift=(1-smoothRange(.08,.20,response))*lerp(.025+.060*amount,.018+.047*amount,dark);
+    float response=luminance(diffused),amount=saturate(tuning.y),dark=tuning.x;
+    float dimming=smoothRange(.70,.99,response)*(.10+.02*dark);
+    float lift=(1-smoothRange(.08,.20,response))*lerp(.025,.018,dark);
     dimming*=motion.x;lift*=motion.x;
     float3 c=lerp(diffused*(1-dimming),1,lift);float lum=luminance(c),coating=.34*motion.y/(1+max(stats.y-.30,0)*4);
-    coating*=1-clearness*(1-.7*smoothRange(.45,.80,lum));
-    c=lerp(saturate(lerp(lum,.315,coating)+(c-lum)*lerp(1,1.2,motion.x)),lerp(.34,.17,dark),solid*motion.y);
+    if((s.params.z==1||s.params.z==2)&&dark<.5)coating=.34*motion.y;
+    c=saturate(lerp(lum,.315,coating)+(c-lum)*lerp(1,1.1,motion.x));
+    // Mesmo véu neutro do oráculo CPU; acompanha a cobertura na animação.
+    float tint=.075*smoothRange(.5,1,amount)*motion.y/(1+max(stats.y-.30,0)*4);
+    c=lerp(saturate(c-.013*motion.y),.53,tint);
+    if(s.params.z==0)c=saturate(c-.012*motion.y);
     float3 transmission=c;
     bool pill=s.rect.z>s.rect.w*1.6,wide=pill&&s.rect.z>s.rect.w*3;
     float strength=lerp(.26,.46,smoothRange(.3,.6,stats.x));strength=lerp(.14,strength,absolute(n.y));
     float span=up*s.glowTop.x+down*s.glowTop.y+side*s.glowTop.z;
     if(pill&&!wide){float darkface=1-smoothRange(.4,.6,stats.x);strength*=1-.08*up*darkface;span*=1-.10*up*darkface;}
-    float glow=strength*exp(-depth/max(span,1e-6))*smoothRange(.15,.40,depth);float3 reflected=sceneAt(p);
+    float glow=.8*strength*exp(-depth/max(span,1e-6))*smoothRange(.15,.40,depth);float3 reflected=sceneAt(p);
     float3 glowLight=lerp(1,saturate(reflected*1.8+.05),smoothRange(.25,.5,stats.y));c=lerp(c,max(c,glowLight),glow);
     float cornerSpread=1+s.reflection.z*absolute(n.x)*up,topWidth=s.glowTop.w*lerp(3,1,motion.x)*cornerSpread;
     float lip=saturate(rimCoverage(d,-.10,topWidth,aa)/max(cover,.001)),shoulder=exp(-depth/1.2);
-    float lower=.98*exp(-pow((depth-.20)/s.rangeLip.z,2))+.025*shoulder;
+    float lowerCenter=wide?.20:.60;
+    float lower=dark>.5?.98*exp(-pow((depth-.20)/s.rangeLip.z,2)):
+        .98*min(rimCoverage(d,-lowerCenter,s.rangeLip.z,aa)/max(cover,.001),1);
+    lower+=.025*shoulder;
     if(pill&&!wide)lip=lerp(lip,saturate(rimCoverage(d,-.25,topWidth*1.2,aa)/max(cover,.001)),1-smoothRange(.4,.6,stats.x));
     if(wide)lip=saturate(plateau(d,topWidth*.85,aa)/max(cover,.001))/.95;lip/=sqrt(cornerSpread);
     if(pill){float along=min(p.x-s.rect.x,s.rect.x+s.rect.z-p.x)/s.params.x;if(wide)lower=exp(-pow(max(depth-.5,0)/(s.rangeLip.z*.85),2));lower*=lerp(.8,1,smoothRange(1.35,1.5,along));}
@@ -207,7 +212,12 @@ float4 shade(Surface s,float2 stats,float2 p,float3 geometry,float density) {
     float sideRim=(s.params.z==1||s.params.z==2)?0:side*.18*exp(-pow((depth-.40)/.35,2));
     float rimStrength=saturate(pow(up,lerp(1.5,s.reflection.x,motion.x))*(.95*lip*topGain+.16*shoulder)+sideRim+pow(down,2.5)*lower*bottomGain);
     if(motion.x<1){float2 reflectedRay=lerp(bentAt(s,p,n,depth),p+n*depth-n*29.83108*(1-motion.z),up);reflected=lerp(reflected,sceneAt(reflectedRay),1-motion.x);}
-    float3 rim=saturate((reflected*1.8+.05)*(1-.10*down));rim=lerp(rim,1,saturate(s.fadeSpec.w*pow(up,8)*lip));
+    float colored=(1-dark)*smoothRange(.25,.65,stats.y)*(s.params.z==1?1-.3*smoothRange(.5,1,amount):1);
+    float neutralWhite=dark<.5&&(s.params.z==1||s.params.z==2)?1.2:1;
+    float topGainTone=lerp(1.8,s.rimTone.x,colored),topWhite=lerp(neutralWhite,s.rimTone.y,colored);
+    float lowerWhite=(1-dark)*lerp(s.rimTone.z,s.rimTone.w,smoothRange(.5,1,amount));
+    float3 rim=saturate((reflected*lerp(1.8,topGainTone,pow(up,4))+.05)*(1-.10*down));
+    rim=lerp(rim,1,saturate(s.fadeSpec.w*topWhite*pow(up,8)*lip+lowerWhite*pow(down,8)*lower));
     float exposure=s.rangeLip.y>s.rangeLip.x?1-smoothRange(s.rangeLip.x,s.rangeLip.y,luminance(rim)):1;
     rim=saturate(rim*(1+exposure*((s.gain.z-1)*pow(up,4)*lip+(s.gain.w-1)*pow(down,4)*lower)));
     rim*=1-(s.reflection.y*positive(-n.x)+s.reflection.w*positive(n.x))*up;c=lerp(c,max(c,rim),rimStrength);

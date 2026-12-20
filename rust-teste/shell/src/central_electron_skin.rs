@@ -65,7 +65,7 @@ pub fn format(size: f32, weight: f32) -> IDWriteTextFormat {
 
 pub fn formats() -> Formats {
     FORMATS.with(|cached| cached.get_or_init(|| Formats {
-        caption: format(CAPTION_SIZE, 625.0), focus: format(CAPTION_SIZE, 650.0), detail: format(DETAIL_SIZE, 400.0),
+        caption: format(CAPTION_SIZE, 625.0), focus: format(11.8, 625.0), detail: format(DETAIL_SIZE, 400.0),
         media: format(12.2, 600.0), artist: format(10.0, 400.0), bar: format(SOUND_LABEL_SIZE, 650.0),
     }).clone())
 }

@@ -91,7 +91,9 @@ impl Uniforms {
                 clip,
                 kernel_radius(scene::ZONE_SIGMA * dpr) as f32,
             ],
-            soft: [2.2 / 1.99, ((2.2 / 1.99) * dpr).log2().max(0.0), 0.0, 0.0],
+            soft: [optics::material_blur(amount) / 1.99,
+                ((optics::material_blur(amount) / 1.99) * dpr).log2().clamp(0.0, 3.0),
+                optics::refraction_strength(amount), 0.0],
             motion: [1.0, 1.0, 0.0, 1.0],
             visibility: [1.0, 1.0, 1.0, 0.0],
             splines: optics::gpu_splines(),
@@ -312,7 +314,7 @@ pub(crate) struct Renderer {
     images: Option<Images>,
     shape_key: String,
     motion: crate::anim::ControlExit,
-    filter_phase: Option<(f32, f32)>,
+    filter_phase: Option<(f32, f32, f32)>,
     scene_geometry: Option<SceneGeometry>,
     shadow_geometry: Option<(scene::Rect, f32)>,
     output_bitmap: Option<ID2D1Bitmap>,
@@ -561,8 +563,8 @@ impl Renderer {
                 let m = self.motion;
                 uniform.motion = [m.optical, m.coating, m.dissolve, m.face];
                 uniform.visibility = [m.rim, m.zone, m.ink, 0.0];
-                uniform.soft[0] = (2.2 * m.optical).max(0.05) / 1.99;
-                uniform.soft[1] = (uniform.soft[0] * dpr).log2().max(0.0);
+                uniform.soft[0] = (optics::material_blur(amount) * m.optical).max(0.05) / 1.99;
+                uniform.soft[1] = (uniform.soft[0] * dpr).log2().clamp(0.0, 3.0);
                 self.context.UpdateSubresource(
                     &self.uniforms,
                     0,
@@ -573,7 +575,7 @@ impl Renderer {
                 );
                 let mut data = [optics::GpuSurface::default(); MAX_SURFACES];
                 for (dst, src) in data.iter_mut().zip(surfaces) {
-                    *dst = optics::GpuSurface::new(*src);
+                    *dst = optics::GpuSurface::new(*src, dark);
                 }
                 self.context.UpdateSubresource(
                     &self.surfaces,
@@ -597,7 +599,8 @@ impl Renderer {
             let zone_changed =
                 scene_changed || self.filter_phase.is_none_or(|p| p.0 != self.motion.zone);
             let soft_changed =
-                zone_changed || self.filter_phase.is_none_or(|p| p.1 != self.motion.optical);
+                zone_changed || self.filter_phase.is_none_or(|p| p.1 != self.motion.optical
+                    || p.2 != optics::material_blur(amount));
             if scene_changed {
                 let _trace = Trace::new("fundo");
                 if let Some((source, region)) = input {
@@ -663,7 +666,7 @@ impl Renderer {
                     gx,
                     gy,
                 );
-                self.filter_phase = Some((self.motion.zone, self.motion.optical));
+                self.filter_phase = Some((self.motion.zone, self.motion.optical, optics::material_blur(amount)));
             }
             self.dispatch(
                 5,
@@ -1379,8 +1382,20 @@ mod tests {
         assert!(renderer_needs_rebuild(true,u32::MAX,0));
     }
     #[test]
+    fn slider_filters_stay_within_the_four_mip_levels_at_every_density() {
+        let group = scene::Rect { x: 0.0, y: 0.0, width: 292.0, height: 500.0 };
+        for dpr in [0.5, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0] {
+            for amount in [0.0, 0.5, 1.0] {
+                let uniforms = Uniforms::new(640, 960, dpr, 8, group, 0.0, false, amount);
+                assert!(uniforms.soft.iter().all(|v| v.is_finite()));
+                assert!((0.0..=3.0).contains(&uniforms.soft[1]));
+                assert!((0.0..=1.0).contains(&uniforms.soft[2]));
+            }
+        }
+    }
+    #[test]
     fn central_gpu_shader_layout_and_kernels() {
-        assert_eq!(size_of::<optics::GpuSurface>(), 112);
+        assert_eq!(size_of::<optics::GpuSurface>(), 128);
         assert_eq!(size_of::<Uniforms>(), 1216);
         for dpr in [0.5, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 4.5, 5.0] {
             let u = Uniforms::new(
