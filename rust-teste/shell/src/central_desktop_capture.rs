@@ -126,9 +126,9 @@ pub(crate) struct DesktopScene {
     window: Window,
     thumbnail: Thumbnail,
     _wallpaper: Option<Thumbnail>,
-    /// Wallpaper Engine/Touhou 之类把动态壁纸挂在可见的 WorkerW 里；桌面的
-    /// thumbnail 不含它，单独叠一层，否则 Central 的折射会采样到黑色（大黑影）。
+    /// Papel animado de outro programa (Wallpaper Engine, Lively), abaixo da mesa transparente do WacOS.
     _live_wallpaper: Option<Thumbnail>,
+    live_host: Option<HWND>,
     update: UpdateScene,
     compositor: Compositor,
     device: IDCompositionDevice2,
@@ -155,6 +155,9 @@ pub(crate) struct DesktopScene {
 // da captura compartilha apenas Latest; nunca toca no compositor nem no contexto D3D.
 impl DesktopScene {
     pub(crate) fn start(d3d: &ID3D11Device, monitor: RECT) -> Result<Self> {
+        Self::start_with(d3d, monitor, live_wallpaper_host(monitor))
+    }
+    fn start_with(d3d: &ID3D11Device, monitor: RECT, live_host: Option<HWND>) -> Result<Self> {
         unsafe {
             let module = GetModuleHandleW(None)?;
             RegisterClassW(&WNDCLASSW {
@@ -222,13 +225,13 @@ impl DesktopScene {
             target.SetRoot(&root)?;
             let dll = GetModuleHandleW(w!("dwmapi.dll"))?;
             let wallpaper = wallpaper_visual(window.0, &desktop, &root, dll, monitor)?;
-            // WorkerW do Wallpaper Engine: thumbnail próprio, atrás da mesa.
-            // Registado depois para ficar abaixo no z-order do compositor.
-            let live_wallpaper = if wallpaper.is_some() {
-                live_wallpaper_visual(window.0, &desktop, &root, dll, monitor)?
-            } else {
-                None
-            };
+            // Sem essa camada a refração mostra preto onde a mesa é transparente. Se ela falhar, a cena segue sem ela.
+            let live_wallpaper = live_host.filter(|_| wallpaper.is_some()).and_then(|source| {
+                wallpaper_layer(window.0, source, &desktop, &root, dll, monitor, 255)
+                    .inspect_err(|e| crate::log!("central cena DWM: sem o papel animado ({:08X})", e.code().0 as u32))
+                    .ok()
+                    .flatten()
+            });
             let create: CreateScene = std::mem::transmute(
                 GetProcAddress(dll, PCSTR(163usize as *const u8)).ok_or(Error::from(E_NOTIMPL))?,
             );
@@ -336,6 +339,7 @@ impl DesktopScene {
                 thumbnail,
                 _wallpaper: wallpaper,
                 _live_wallpaper: live_wallpaper,
+                live_host,
                 update,
                 compositor,
                 device,
@@ -394,7 +398,7 @@ impl DesktopScene {
         Ok(())
     }
     pub(crate) fn resume(&mut self, monitor:RECT) -> Result<bool> {
-        if self.monitor!=monitor || self.snapshot.as_ref()!=Some(&self.current_snapshot()?){return Ok(false);}
+        if self.monitor!=monitor || self.live_host!=live_wallpaper_host(monitor) || self.snapshot.as_ref()!=Some(&self.current_snapshot()?){return Ok(false);}
         // Nunca reutiliza a imagem que antecede a troca de janela.
         if let Some(previous)=self.parked_generation.take() {
             if self.latest.lock().unwrap().generation==previous {return Ok(false);}
@@ -503,6 +507,14 @@ impl DesktopScene {
     }
 }
 
+/// A mesa do WacOS neste monitor.
+unsafe fn wacos_desktop(monitor: RECT) -> Option<HWND> {
+    FindWindowW(w!("SequoiaMesa"), None).ok().filter(|h|IsWindowVisible(*h).as_bool() && {
+        let mut r=RECT::default();
+        GetWindowRect(*h,&mut r).is_ok() && r==monitor
+    })
+}
+
 // A cena multijanela não inclui a camada de papel de parede do DWM. Mantém ela
 // no fundo também no teste isolado, onde a Mesa do WacOS pode nem estar aberta.
 unsafe fn wallpaper_visual(
@@ -512,13 +524,38 @@ unsafe fn wallpaper_visual(
     dll: HMODULE,
     monitor: RECT,
 ) -> Result<Option<Thumbnail>> {
-    let Ok(source) = FindWindowW(w!("SequoiaMesa"), None)
-        .ok().filter(|h|IsWindowVisible(*h).as_bool() && {
-            let mut r=RECT::default();
-            GetWindowRect(*h,&mut r).is_ok() && r==monitor
-        }).map(Ok).unwrap_or_else(||FindWindowW(w!("Progman"),None)) else {
+    let Ok(source) = wacos_desktop(monitor).map(Ok).unwrap_or_else(||FindWindowW(w!("Progman"),None)) else {
         return Ok(None);
     };
+    wallpaper_layer(host, source, device, root, dll, monitor, 254)
+}
+
+/// O papel animado que cobre a maior parte deste monitor. A Progman só conta quando a mesa do WacOS está por cima:
+/// sem ela, a Progman já é a camada de `wallpaper_visual`.
+fn live_wallpaper_host(monitor: RECT) -> Option<HWND> {
+    crate::mesa::live_wallpaper_host(|h| unsafe {
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).is_ok() && covers_most(r, monitor)
+            && (crate::shell::class_name(h) != "Progman" || wacos_desktop(monitor).is_some())
+    })
+}
+fn covers_most(r: RECT, monitor: RECT) -> bool {
+    let w = (r.right.min(monitor.right) - r.left.max(monitor.left)).max(0) as i64;
+    let h = (r.bottom.min(monitor.bottom) - r.top.max(monitor.top)).max(0) as i64;
+    let area = (monitor.right - monitor.left) as i64 * (monitor.bottom - monitor.top) as i64;
+    area > 0 && w * h * 3 >= area * 2
+}
+
+/// Uma janela de papel de parede abaixo de tudo o que já está em `root`.
+unsafe fn wallpaper_layer(
+    host: HWND,
+    source: HWND,
+    device: &IDCompositionDesktopDevice,
+    root: &IDCompositionVisual2,
+    dll: HMODULE,
+    monitor: RECT,
+    opacity: u8,
+) -> Result<Option<Thumbnail>> {
     let Some(address) = GetProcAddress(dll, PCSTR(147usize as *const u8)) else {
         return Ok(None);
     };
@@ -544,7 +581,7 @@ unsafe fn wallpaper_visual(
             right: monitor.right - bounds.left,
             bottom: monitor.bottom - bounds.top,
         },
-        opacity: 254,
+        opacity,
         fVisible: TRUE,
         fSourceClientAreaOnly: FALSE,
     };
@@ -557,74 +594,6 @@ unsafe fn wallpaper_visual(
     let visual = IDCompositionVisual::from_raw(raw);
     root.AddVisual(&visual, true, None)?;
     Ok(Some(thumbnail))
-}
-
-/// Wallpaper Engine e papéis animados parecidos penduram a janela do vídeo num
-/// WorkerW visível abaixo da mesa. O thumbnail da mesa não a inclui: sem esta
-/// camada a Central refrata preto onde devia estar o papel (sombra enorme).
-unsafe fn live_wallpaper_visual(
-    host: HWND,
-    device: &IDCompositionDesktopDevice,
-    root: &IDCompositionVisual2,
-    dll: HMODULE,
-    monitor: RECT,
-) -> Result<Option<Thumbnail>> {
-    let Some(address) = GetProcAddress(dll, PCSTR(147usize as *const u8)) else {
-        return Ok(None);
-    };
-    let create: CreateThumbnail = std::mem::transmute(address);
-
-    struct Find { monitor: RECT, found: Option<HWND> }
-    unsafe extern "system" fn visit(h: HWND, data: LPARAM) -> BOOL {
-        let state = &mut *(data.0 as *mut Find);
-        if !IsWindowVisible(h).as_bool() || crate::shell::class_name(h) != "WorkerW" {
-            return TRUE;
-        }
-        let mut r = RECT::default();
-        if GetWindowRect(h, &mut r).is_err() { return TRUE; }
-        let w = r.right - r.left;
-        let hh = r.bottom - r.top;
-        let mw = state.monitor.right - state.monitor.left;
-        let mh = state.monitor.bottom - state.monitor.top;
-        // WorkerW de 135x37 é auxiliar do Windows; o do Wallpaper Engine cobre o monitor.
-        if mw > 0 && mh > 0 && w * 3 >= mw * 2 && hh * 3 >= mh * 2 {
-            state.found = Some(h);
-            return FALSE;
-        }
-        TRUE
-    }
-    let mut find = Find { monitor, found: None };
-    unsafe { EnumWindows(Some(visit), LPARAM(&mut find as *mut _ as isize))?; }
-    let Some(source) = find.found else { return Ok(None); };
-
-    let mut bounds = RECT::default();
-    GetWindowRect(source, &mut bounds)?;
-    let props = DWM_THUMBNAIL_PROPERTIES {
-        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE
-            | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY
-            | 0x04000000,
-        rcDestination: RECT {
-            left: 0, top: 0,
-            right: monitor.right - monitor.left,
-            bottom: monitor.bottom - monitor.top,
-        },
-        rcSource: RECT {
-            left: monitor.left - bounds.left,
-            top: monitor.top - bounds.top,
-            right: monitor.right - bounds.left,
-            bottom: monitor.bottom - bounds.top,
-        },
-        opacity: 255,
-        fVisible: TRUE,
-        fSourceClientAreaOnly: FALSE,
-    };
-    let (mut raw, mut id) = (std::ptr::null_mut(), 0);
-    create(host, source, 2, &props, device.as_raw(), &mut raw, &mut id).ok()?;
-    if raw.is_null() { return Err(Error::from(E_FAIL)); }
-    let visual = IDCompositionVisual::from_raw(raw);
-    // TRUE fica abaixo dos irmãos: esta camada é o papel, atrás da mesa.
-    root.AddVisual(&visual, true, None)?;
-    Ok(Some(Thumbnail(id)))
 }
 
 impl Drop for DesktopScene {
@@ -785,5 +754,69 @@ mod tests {
         assert!(exclude_window("Overlay", false, WS_EX_TRANSPARENT.0, false));
         assert!(exclude_window("Protected", false, 0, true));
         assert!(exclude_window("ShellSombra", false, 0, true));
+    }
+
+    #[test]
+    fn live_wallpaper_must_cover_this_monitor() {
+        let left=RECT{left:-1920,top:0,right:0,bottom:1080};
+        let main=RECT{left:0,top:0,right:2560,bottom:1600};
+        assert!(covers_most(main,main));
+        assert!(!covers_most(left,main));
+        assert!(covers_most(RECT{left:-1920,top:0,right:2560,bottom:1600},left));
+        // a WorkerW auxiliar do Windows
+        assert!(!covers_most(RECT{left:0,top:0,right:135,bottom:37},main));
+    }
+    /// Janela de verdade fora da tela: a cor do papel animado tem de chegar à imagem que o vidro refrata.
+    #[test]
+    #[ignore = "precisa de GPU e do DWM"]
+    fn live_wallpaper_reaches_the_captured_scene() {
+        use comum::windows::Win32::Graphics::Gdi::*;
+        unsafe {
+            let module = GetModuleHandleW(None).unwrap();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(scene_proc), hInstance: module.into(), lpszClassName: w!("WorkerW"), ..Default::default() });
+            let monitor = RECT { left: -20000, top: -20000, right: -19200, bottom: -19400 };
+            let h = Window(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, w!("WorkerW"), w!(""), WS_POPUP, monitor.left, monitor.top, 800, 600, None, None, module, None).unwrap());
+            // fora da tela o GDI não pinta: a imagem verde entra pronta
+            let size = SIZE { cx: 800, cy: 600 };
+            let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: 800, biHeight: -600, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+            let (dc, mut bits) = (CreateCompatibleDC(None), std::ptr::null_mut());
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            std::slice::from_raw_parts_mut(bits as *mut u32, 800 * 600).fill(0xff20c040);
+            let old = SelectObject(dc, bitmap);
+            let blend = BLENDFUNCTION { SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
+            UpdateLayeredWindow(h.0, None, None, Some(&size), dc, Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA).unwrap();
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            let _ = ShowWindow(h.0, SW_SHOWNOACTIVATE);
+            let (mut device, mut context) = (None, None);
+            D3D11CreateDevice(None, comum::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE, None, D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).unwrap();
+            let (device, context) = (device.unwrap(), context.unwrap());
+            let green = |live: Option<HWND>, until: u8| {
+                let mut scene = DesktopScene::start_with(&device, monitor, live).unwrap();
+                assert_eq!(scene._live_wallpaper.is_some(), live.is_some());
+                let (begin, mut seen) = (Instant::now(), None);
+                while begin.elapsed().as_millis() < 3000 && seen.is_none_or(|g| g < until) {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    if let Some((_, _, texture)) = scene.sample(&context) {
+                        let area = D3D11_BOX { left: 400, top: 300, front: 0, right: 401, bottom: 301, back: 1 };
+                        context.CopySubresourceRegion(&scene.probe, 0, 0, 0, 0, &texture, 0, Some(&area));
+                        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                        context.Map(&scene.probe, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
+                        seen = Some(*(map.pData as *const u8).add(1));
+                        context.Unmap(&scene.probe, 0);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                seen
+            };
+            // sem a camada: preto (o erro relatado); com ela: o verde da janela; janela morta: a cena segue sem a camada
+            assert!(green(None, 1).is_none_or(|g| g < 8));
+            assert!(green(Some(h.0), 180).is_some_and(|g| g > 180));
+            assert!(DesktopScene::start_with(&device, monitor, Some(HWND(0x7ffffff0 as *mut _))).is_ok_and(|s| s._live_wallpaper.is_none()));
+        }
     }
 }

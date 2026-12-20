@@ -2509,10 +2509,13 @@ fn label_on_light(lb: &D2D_RECT_F) -> bool {
     }
 }/// papel de parede animado (Lively e parecidos): uma janela de outro programa dentro da mesa do Windows
 fn live_wallpaper_now() -> bool {
+    live_wallpaper_host(|_| true).is_some()
+}
+/// a janela da mesa do Windows (Progman ou WorkerW) com o papel de parede animado de outro programa dentro
+pub(crate) fn live_wallpaper_host(serve: impl Fn(HWND) -> bool) -> Option<HWND> {
     unsafe {
         let pm = FindWindowW(w!("Progman"), None).unwrap_or_default();
         let ex_pid = pid_of(pm);
-        let mut found = (ex_pid, false);
         unsafe extern "system" fn cb(c: HWND, l: LPARAM) -> BOOL {
             let st = &mut *(l.0 as *mut (u32, bool));
             let pid = pid_of(c);
@@ -2522,21 +2525,24 @@ fn live_wallpaper_now() -> bool {
             }
             TRUE
         }
-        let lp = LPARAM(&mut found as *mut _ as isize);
-        if !pm.0.is_null() {
-            let _ = EnumChildWindows(pm, Some(cb), lp);
+        let tem = |h: HWND| {
+            let mut found = (ex_pid, false);
+            let _ = EnumChildWindows(h, Some(cb), LPARAM(&mut found as *mut _ as isize));
+            found.1
+        };
+        if !pm.0.is_null() && tem(pm) && serve(pm) {
+            return Some(pm);
         }
         let mut w_ = HWND::default();
-        while !found.1 {
+        loop {
             w_ = FindWindowExW(None, w_, w!("WorkerW"), None).unwrap_or_default();
             if w_.0.is_null() {
-                break;
+                return None;
             }
-            if pid_of(w_) == ex_pid && IsWindowVisible(w_).as_bool() {
-                let _ = EnumChildWindows(w_, Some(cb), lp);
+            if pid_of(w_) == ex_pid && IsWindowVisible(w_).as_bool() && tem(w_) && serve(w_) {
+                return Some(w_);
             }
         }
-        found.1
     }
 }
 fn paint_layered(m: &mut Mon) {

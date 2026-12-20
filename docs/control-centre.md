@@ -19,6 +19,13 @@ Reversing these values hides app pixels behind wallpaper. The passive diagnostic
 below compares both app interiors and exposed shadow pixels against independent
 window and monitor captures, so this regression cannot pass as a shadow fix.
 
+With an animated wallpaper from another program (Wallpaper Engine, Lively) the WacOS
+desktop is transparent. The Explorer window that hosts the wallpaper (`WorkerW` or
+`Progman`) is then captured as one more layer below the desktop; without it the glass
+refracts black. A failure in this layer is logged and the scene continues without it.
+`cargo test -p wacos-shell live_wallpaper -- --include-ignored` checks it with a real
+window placed off-screen (needs a GPU).
+
 The first valid frame is awaited while hidden. The latest frame replaces older
 frames instead of queuing them; notifications share the existing selected-rate
 budget and the 30 Hz battery-saving limit. GPU textures are copied before capture
